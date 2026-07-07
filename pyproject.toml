@@ -1,0 +1,16 @@
+[project]
+name = "loot"
+version = "0.1.0"
+description = "Install any package from a simple text file — dispatches to dnf, apt, pip, cargo, go, npm, gem, snap, flatpak, brew, or GitHub releases"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+    "distro>=1.9.0",
+]
+
+[project.urls]
+homepage = "https://github.com/j0yb0y-m/loot"
+repository = "https://github.com/j0yb0y-m/loot"
+
+[project.scripts]
+loot = "loot:main"

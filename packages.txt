@@ -1,0 +1,44 @@
+# ── General tools ──────────────────────────────────────────────────────────
+github.com/junegunn/fzf                        # git clone
+rust bat                                       # cargo install
+pip black                                      # pip install
+
+# ── Password cracking ──────────────────────────────────────────────────────
+hashcat                                        # known-tools: dnf
+john                                           # known-tools: dnf
+john-jumbo                                     # known-tools: git clone
+
+# ── AD / Windows tools ─────────────────────────────────────────────────────
+bloodhound                                     # known-tools: github-release
+impacket                                       # known-tools: pip install
+responder                                      # known-tools: git clone
+mitm6                                          # known-tools: pip install
+netexec                                        # known-tools: pip install
+
+# ── Web app pentesting ─────────────────────────────────────────────────────
+ffuf                                           # known-tools: go install
+gobuster                                       # known-tools: go install
+nuclei                                         # known-tools: go install
+sqlmap                                         # known-tools: pip install
+dirsearch                                      # known-tools: pip install
+wfuzz                                          # known-tools: pip install
+feroxbuster                                    # known-tools: cargo install
+
+# ── Recon / subdomain discovery ────────────────────────────────────────────
+subfinder                                      # known-tools: go install
+httpx                                          # known-tools: go install
+naabu                                          # known-tools: go install
+katana                                         # known-tools: go install
+findomain                                      # known-tools: cargo install
+
+# ── Exploitation framework ─────────────────────────────────────────────────
+pwntools                                       # known-tools: pip install
+dalfox                                         # known-tools: go install
+rustscan                                       # known-tools: cargo install
+interactsh                                     # known-tools: go install
+
+# ── Explicit formats ───────────────────────────────────────────────────────
+release:hashcat/hashcat                        # download latest release binary
+go github.com/projectdiscovery/chaos-client/cmd/chaos
+pip arjun
+cargo xc
