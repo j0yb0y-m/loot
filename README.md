@@ -20,17 +20,41 @@
 - **Already-installed skip** — skips packages already on your system
 - **Distro-aware** — detects Fedora, Ubuntu, Arch, openSUSE, Alpine, FreeBSD
 
+## Installation
+
+```bash
+git clone https://github.com/j0yb0y-m/loot.git
+cd loot
+
+# Install with uv (recommended)
+uv sync
+
+# Or install with pip
+pip install -e .
+```
+
+Now `loot` is available as a CLI command:
+```bash
+loot packages.txt
+```
+
+You can also run it directly without installation:
+```bash
+python loot.py packages.txt
+```
+
 ## Quick start
 
 ```bash
 # Install from a manifest
-python loot.py packages.txt
+loot packages.txt
+# or: python loot.py packages.txt
 
 # Parallel (4 workers)
-python loot.py -j 4 packages.txt
+loot -j 4 packages.txt
 
 # Auto-detect bare package names
-python loot.py --auto packages.txt
+loot --auto packages.txt
 ```
 
 ## Example manifest

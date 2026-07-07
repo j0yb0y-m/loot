@@ -21,13 +21,37 @@ try:
 except ImportError:
     distro = None
 
-# ── Platform detection ───────────────────────────────────────────────────
+# ── Platform ─────────────────────────────────────────────────────────────
 SYSTEM = platform.system()
 ARCH   = platform.machine()
 
 TOOLS_DIR = Path.home() / "tools"
 BIN_DIR   = Path.home() / ".local" / "bin"
 CACHE_DIR = Path.home() / ".cache" / "loot"
+
+# ── Global flags ─────────────────────────────────────────────────────────
+DRY_RUN  = False
+VERBOSE  = 1
+AUTO_DETECT = False
+
+# ── Logging tee ──────────────────────────────────────────────────────────
+class _Tee:
+    def __init__(self, *files):
+        self.files = files
+    def write(self, data):
+        for f in self.files:
+            try:
+                f.write(data)
+            except ValueError:
+                pass
+    def flush(self):
+        for f in self.files:
+            try:
+                f.flush()
+            except ValueError:
+                pass
+    def isatty(self):
+        return self.files[0].isatty()
 
 
 # ── Known tools database ─────────────────────────────────────────────────
@@ -86,10 +110,10 @@ POST_HINTS = {
 def _cpu_count():
     if SYSTEM == "Windows":
         return int(os.environ.get("NUMBER_OF_PROCESSORS", 4))
-    elif SYSTEM == "Darwin":
-        r = subprocess.run(["sysctl", "-n", "hw.ncpu"], capture_output=True, text=True)
+    if SYSTEM == "Darwin":
+        r = _run_cmd(["sysctl", "-n", "hw.ncpu"], capture_output=True, text=True)
         return int(r.stdout.strip() or 4)
-    r = subprocess.run(["nproc"], capture_output=True, text=True)
+    r = _run_cmd(["nproc"], capture_output=True, text=True)
     return int(r.stdout.strip() or 4)
 
 
@@ -109,11 +133,11 @@ def _link_binary(src, name):
 def native_manager():
     if SYSTEM == "Linux":
         return _linux_native()
-    elif SYSTEM == "Darwin":
+    if SYSTEM == "Darwin":
         if shutil.which("brew"):
             return ["brew", "install"]
         return ["pip3", "install"]
-    elif SYSTEM == "Windows":
+    if SYSTEM == "Windows":
         if shutil.which("winget"):
             return ["winget", "install"]
         if shutil.which("choco"):
@@ -199,7 +223,6 @@ if DEFAULT_KEY is None:
 
 _lock = threading.Lock()
 stats = {"total": 0, "installed": 0, "failed": 0, "already_installed": 0}
-AUTO_DETECT = False
 
 # ── Registry cache ────────────────────────────────────────────────────────
 CACHE_FILE = CACHE_DIR / "registry_cache.json"
@@ -243,6 +266,26 @@ def _cache_store(pkg, mgr):
     _save_cache()
 
 
+# ── Subprocess runner ────────────────────────────────────────────────────
+def _run_cmd(cmd, **kwargs):
+    if DRY_RUN:
+        print(f"  [DRY-RUN] {' '.join(str(c) for c in cmd)}")
+        return type("_R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    # Respect verbosity for non-captured calls
+    if "capture_output" not in kwargs:
+        if VERBOSE <= 0:
+            kwargs.setdefault("stdout", subprocess.DEVNULL)
+            kwargs.setdefault("stderr", subprocess.DEVNULL)
+        elif VERBOSE <= 1:
+            kwargs.setdefault("stdout", subprocess.DEVNULL)
+
+    r = subprocess.run(cmd, **kwargs)
+    if r.returncode != 0 and kwargs.get("check"):
+        raise subprocess.CalledProcessError(r.returncode, cmd)
+    return r
+
+
 # ── Network helpers ──────────────────────────────────────────────────────
 _NETWORK_OK = None
 _UA = "loot/1.0"
@@ -254,8 +297,7 @@ def _has_network():
         return _NETWORK_OK
     try:
         req = urllib.request.Request(
-            "http://clients3.google.com/generate_204",
-            headers={"User-Agent": _UA},
+            "http://clients3.google.com/generate_204", headers={"User-Agent": _UA},
         )
         with urllib.request.urlopen(req, timeout=2):
             _NETWORK_OK = True
@@ -277,7 +319,9 @@ def _http_ok(url, timeout=2):
 
 def _http_json(url, timeout=5):
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept": "application/json"})
+        req = urllib.request.Request(
+            url, headers={"User-Agent": _UA, "Accept": "application/json"}
+        )
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read())
     except Exception:
@@ -287,8 +331,7 @@ def _http_json(url, timeout=5):
 def _in_distro_cache(pkg):
     if DISTRO_REPO_CMD is None:
         return False
-    cmd = DISTRO_REPO_CMD + [pkg]
-    r = subprocess.run(cmd, capture_output=True)
+    r = _run_cmd(DISTRO_REPO_CMD + [pkg], capture_output=True)
     return r.returncode == 0
 
 
@@ -332,21 +375,19 @@ def detect_manager(pkg):
 # ── Already-installed checks ─────────────────────────────────────────────
 def check_installed(first, pkg):
     if first in CHECKERS_SIMPLE:
-        cmd = CHECKERS_SIMPLE[first] + [pkg]
-        r = subprocess.run(cmd, capture_output=True)
+        r = _run_cmd(CHECKERS_SIMPLE[first] + [pkg], capture_output=True)
         return r.returncode == 0
     if first == "rust":
-        r = subprocess.run(["cargo", "install", "--list"], capture_output=True, text=True)
+        r = _run_cmd(["cargo", "install", "--list"], capture_output=True, text=True)
         return pkg in r.stdout
     if first == "flatpak":
-        r = subprocess.run(["flatpak", "list", "--app"], capture_output=True, text=True)
+        r = _run_cmd(["flatpak", "list", "--app"], capture_output=True, text=True)
         return pkg in r.stdout
     return False
 
 
 def has_manager(mgr):
-    cmd = MANAGERS[mgr][0]
-    return shutil.which(cmd) is not None
+    return shutil.which(MANAGERS[mgr][0]) is not None
 
 
 def _print_hint(pkg):
@@ -371,29 +412,23 @@ def _run_setup(setup_cmds, tool_name, dest):
             continue
         cmd = cmd[1:].strip()
 
-        # Platform filter
         if cmd.startswith("linux:"):
-            if SYSTEM != "Linux":
-                continue
+            if SYSTEM != "Linux": continue
             cmd = cmd[6:].strip()
         elif cmd.startswith("macos:"):
-            if SYSTEM != "Darwin":
-                continue
+            if SYSTEM != "Darwin": continue
             cmd = cmd[6:].strip()
         elif cmd.startswith("windows:"):
-            if SYSTEM != "Windows":
-                continue
+            if SYSTEM != "Windows": continue
             cmd = cmd[8:].strip()
 
         if not cmd:
             continue
-
-        # Skip sudo on Windows
         if SYSTEM == "Windows" and cmd.startswith("sudo "):
             continue
 
         cmd = cmd.format(**ctx)
-        r = subprocess.run(cmd, shell=True, capture_output=(stats.get("failed", 0) > 0))
+        r = _run_cmd(cmd, shell=True)
         if r.returncode != 0:
             raise RuntimeError(f"Setup step failed ({r.returncode}): {cmd}")
 
@@ -419,26 +454,16 @@ def _pick_asset(assets):
     def score(asset):
         s = 0
         name = asset.get("name", "").lower()
-        if any(kw in name for kw in os_kw):
-            s += 10
-        if any(kw in name for kw in arch_kw):
-            s += 10
-        if name.endswith((".tar.gz", ".tar.xz", ".tar.bz2", ".tgz")):
-            s += 3
-        elif name.endswith(".zip"):
-            s += 2
-        elif SYSTEM == "Windows" and name.endswith(".exe"):
-            s += 5
-        elif SYSTEM == "Darwin" and name.endswith(".dmg"):
-            s += 3
-        if not any(name.endswith(e) for e in (".gz", ".xz", ".bz2", ".zip", ".tgz", ".tar", ".exe", ".dmg", ".msi")):
-            s += 1
-        if "debug" in name or "dbg" in name:
-            s -= 20
-        if "source" in name:
-            s -= 5
-        if "386" in name or "i686" in name:
-            s -= 10
+        if any(kw in name for kw in os_kw):           s += 10
+        if any(kw in name for kw in arch_kw):          s += 10
+        if name.endswith((".tar.gz", ".tar.xz", ".tar.bz2", ".tgz")): s += 3
+        elif name.endswith(".zip"):                    s += 2
+        elif SYSTEM == "Windows" and name.endswith(".exe"): s += 5
+        elif SYSTEM == "Darwin" and name.endswith(".dmg"):  s += 3
+        if not any(name.endswith(e) for e in (".gz", ".xz", ".bz2", ".zip", ".tgz", ".tar", ".exe", ".dmg", ".msi")): s += 1
+        if "debug" in name or "dbg" in name:           s -= 20
+        if "source" in name:                           s -= 5
+        if "386" in name or "i686" in name:            s -= 10
         return s
 
     scored = [(score(a), a) for a in assets]
@@ -479,20 +504,22 @@ def _extract_asset(asset_path, dest_dir, strip_top=True):
 
 
 def github_release_install(spec, setup=None):
+    if DRY_RUN:
+        print(f"  [DRY-RUN] Download release: {spec}")
+        return
+
     spec = spec.strip().rstrip("/")
     if "/" not in spec:
         raise RuntimeError(f"Invalid release spec: {spec}")
     user, repo = spec.split("/", 1)
     repo = repo.split("/")[0]
-    dest_dir = str(TOOLS_DIR / repo.lower())
     TOOLS_DIR.mkdir(parents=True, exist_ok=True)
+    dest = TOOLS_DIR / repo.lower()
 
-    dest = Path(dest_dir)
     if dest.exists():
-        shutil.rmtree(dest_dir)
+        shutil.rmtree(str(dest))
 
-    api_url = f"https://api.github.com/repos/{user}/{repo}/releases/latest"
-    data = _http_json(api_url)
+    data = _http_json(f"https://api.github.com/repos/{user}/{repo}/releases/latest")
     if not data:
         raise RuntimeError(f"Failed to fetch latest release for {user}/{repo}")
 
@@ -507,12 +534,12 @@ def github_release_install(spec, setup=None):
 
     dl_url = asset["browser_download_url"]
     fname = asset["name"]
-    tmp = str(TOOLS_DIR / f".{repo}_download_{fname}")
+    tmp = TOOLS_DIR / f".{repo}_download_{fname}"
 
-    _download(dl_url, tmp)
+    _download(dl_url, str(tmp))
     dest.mkdir(parents=True, exist_ok=True)
-    _extract_asset(tmp, str(dest))
-    os.remove(tmp)
+    _extract_asset(str(tmp), str(dest))
+    os.remove(str(tmp))
 
     bin_name = None
     for f in dest.iterdir():
@@ -530,9 +557,12 @@ def github_release_install(spec, setup=None):
 
 # ── Git clone ────────────────────────────────────────────────────────────
 def git_clone(line, setup=None):
+    if DRY_RUN:
+        print(f"  [DRY-RUN] git clone: {line.strip()}")
+        return
+
     url = line.strip()
     branch = None
-
     if "#" in url:
         url, branch = url.split("#", 1)
     url = re.sub(r"\.git$", "", url)
@@ -546,13 +576,13 @@ def git_clone(line, setup=None):
     dest = str(TOOLS_DIR / name)
 
     if os.path.exists(dest):
-        subprocess.run(["git", "-C", dest, "pull", "--ff-only"], check=True)
+        _run_cmd(["git", "-C", dest, "pull", "--ff-only"])
     else:
         cmd = ["git", "clone"]
         if branch:
             cmd += ["--branch", branch]
         cmd += [url, dest]
-        subprocess.run(cmd, check=True)
+        _run_cmd(cmd)
 
     if setup:
         _run_setup(setup, name, dest)
@@ -571,17 +601,22 @@ def install(line, setup=None):
     pkg_name_for_hint = line.split()[0] if line.split() else ""
 
     try:
+        if DRY_RUN:
+            print(f"  [DRY-RUN] Install: {line}")
+
         if re.match(r"(https?://)?github\.com/", line):
             git_clone(line, setup)
-            with _lock:
-                stats["installed"] += 1
+            if not DRY_RUN:
+                with _lock:
+                    stats["installed"] += 1
             return
 
         if re.match(r"^release:", line):
             spec = line.split(":", 1)[1].strip()
             github_release_install(spec, setup)
-            with _lock:
-                stats["installed"] += 1
+            if not DRY_RUN:
+                with _lock:
+                    stats["installed"] += 1
             return
 
         parts = line.split(maxsplit=1)
@@ -594,14 +629,16 @@ def install(line, setup=None):
                 method, target = KNOWN_TOOLS[pkg_name]
                 if method == "github-release":
                     github_release_install(target, setup)
-                    with _lock:
-                        stats["installed"] += 1
-                    _print_hint(pkg_name)
+                    if not DRY_RUN:
+                        with _lock:
+                            stats["installed"] += 1
+                        _print_hint(pkg_name)
                     return
                 elif method == "git":
                     git_clone(target, setup)
-                    with _lock:
-                        stats["installed"] += 1
+                    if not DRY_RUN:
+                        with _lock:
+                            stats["installed"] += 1
                     return
                 else:
                     first = method
@@ -615,8 +652,11 @@ def install(line, setup=None):
                 rest = pkg_name
             pkg_name_for_hint = pkg_name
 
-        pkgs = shlex.split(rest) if rest else []
+        if DRY_RUN:
+            print(f"  [DRY-RUN] Manager: {first}  Package: {rest}")
+            return
 
+        pkgs = shlex.split(rest) if rest else []
         if first == "go":
             pkgs = [f"{p}@latest" for p in pkgs]
 
@@ -631,11 +671,9 @@ def install(line, setup=None):
                     stats["already_installed"] += 1
                 return
 
-        cmd = MANAGERS[first] + pkgs
-        subprocess.run(cmd, check=True)
+        _run_cmd(MANAGERS[first] + pkgs)
         with _lock:
             stats["installed"] += 1
-
         _print_hint(pkg_name_for_hint)
 
     except Exception:
@@ -650,6 +688,8 @@ def print_summary():
         parts.append(f"Already installed: {s['already_installed']}")
     if s["failed"]:
         parts.append(f"Failed: {s['failed']}")
+    if DRY_RUN:
+        parts.append("DRY-RUN")
     line = "  |  ".join(parts)
     print()
     print("=" * len(line))
@@ -662,38 +702,42 @@ def parse_entries(lines):
     current_setup = []
     for raw in lines:
         stripped = raw.strip()
-
         if not stripped or stripped.startswith("#"):
             if current_setup:
-                entries[-1]["setup"] = current_setup
+                if entries:
+                    entries[-1]["setup"] = current_setup
                 current_setup = []
             continue
-
         if stripped.startswith("@"):
             current_setup.append(raw[raw.index("@"):])
         else:
             if current_setup:
-                entries[-1]["setup"] = current_setup
+                if entries:
+                    entries[-1]["setup"] = current_setup
                 current_setup = []
             entries.append({"line": raw, "setup": []})
-
-    if current_setup:
-        if entries:
-            entries[-1]["setup"] = current_setup
-
+    if current_setup and entries:
+        entries[-1]["setup"] = current_setup
     return entries
 
 
 def main():
-    global AUTO_DETECT
+    global AUTO_DETECT, DRY_RUN, VERBOSE, TOOLS_DIR
 
     args = []
     workers = 0
+    log_path = None
     i = 1
     while i < len(sys.argv):
         arg = sys.argv[i]
         if arg == "--auto":
             AUTO_DETECT = True
+        elif arg == "--dry-run":
+            DRY_RUN = True
+        elif arg in ("-v", "--verbose"):
+            VERBOSE = 2
+        elif arg in ("-q", "--quiet"):
+            VERBOSE = 0
         elif arg in ("-j", "--parallel", "-p"):
             if i + 1 < len(sys.argv) and sys.argv[i + 1].isdigit():
                 workers = int(sys.argv[i + 1])
@@ -705,25 +749,57 @@ def main():
                 workers = int(arg[2:])
             except:
                 workers = 4
+        elif arg == "--tools-dir":
+            if i + 1 < len(sys.argv):
+                TOOLS_DIR = Path(sys.argv[i + 1])
+                i += 1
+        elif arg.startswith("--tools-dir="):
+            TOOLS_DIR = Path(arg.split("=", 1)[1])
+        elif arg == "--log":
+            if i + 1 < len(sys.argv):
+                log_path = sys.argv[i + 1]
+                i += 1
+        elif arg.startswith("--log="):
+            log_path = arg.split("=", 1)[1]
         elif not arg.startswith("-"):
             args.append(arg)
         i += 1
 
     if not args:
-        print("Usage: python loot.py [--auto] [-j N] <packages.txt>")
+        print("Usage: python loot.py [--auto] [--dry-run] [-v] [-q] [-j N] [--tools-dir PATH] [--log FILE] <manifest.txt> [...]")
         sys.exit(1)
 
-    with open(args[0]) as f:
-        lines = [l for l in f]
+    # Read all manifests
+    entries = []
+    for fpath in args:
+        with open(fpath) as f:
+            lines = [l for l in f]
+        entries.extend(parse_entries(lines))
 
-    entries = parse_entries(lines)
+    if not entries:
+        print("  No packages to install.")
+        return
 
-    if workers:
-        with ThreadPoolExecutor(max_workers=workers) as exe:
-            list(exe.map(lambda e: install(e["line"], e["setup"]), entries))
-    else:
-        for e in entries:
-            install(e["line"], e["setup"])
+    # Set up logging / quiet mode
+    original_stdout = sys.stdout
+    log_handle = None
+    if log_path:
+        log_handle = open(log_path, "w")
+        sys.stdout = _Tee(sys.stdout, log_handle)
+    elif VERBOSE <= 0:
+        sys.stdout = open(os.devnull, "w")
+
+    try:
+        if workers:
+            with ThreadPoolExecutor(max_workers=workers) as exe:
+                list(exe.map(lambda e: install(e["line"], e["setup"]), entries))
+        else:
+            for e in entries:
+                install(e["line"], e["setup"])
+    finally:
+        sys.stdout = original_stdout
+        if log_handle:
+            log_handle.close()
 
     print_summary()
 
