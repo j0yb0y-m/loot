@@ -1,0 +1,8 @@
+[settings]
+# Default flags applied when not overridden on the CLI
+auto = true
+workers = 4
+verify = true
+# tools_dir = "~/tools"
+# dry_run = false
+# verbose = false

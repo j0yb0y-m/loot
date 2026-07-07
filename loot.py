@@ -14,6 +14,8 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+import tomllib
+
 import platform
 
 try:
@@ -33,6 +35,7 @@ CACHE_DIR = Path.home() / ".cache" / "loot"
 DRY_RUN  = False
 VERBOSE  = 1
 AUTO_DETECT = False
+VERIFY = False
 
 # ── Logging tee ──────────────────────────────────────────────────────────
 class _Tee:
@@ -52,6 +55,23 @@ class _Tee:
                 pass
     def isatty(self):
         return self.files[0].isatty()
+
+
+# ── Config file ──────────────────────────────────────────────────────────
+def _load_config():
+    paths = [
+        Path.cwd() / "loot.toml",
+        Path.home() / ".config" / "loot" / "loot.toml",
+        Path.home() / ".loot.toml",
+    ]
+    for p in paths:
+        if p.exists():
+            try:
+                with open(p, "rb") as f:
+                    return tomllib.load(f)
+            except Exception:
+                pass
+    return {}
 
 
 # ── Known tools database ─────────────────────────────────────────────────
@@ -103,6 +123,17 @@ POST_HINTS = {
     "john":       "Usage: john --wordlist=/usr/share/wordlists/rockyou.txt <hashfile>",
     "impacket":   "Tools: impacket-scripts, secretsdump.py, smbclient.py etc.",
     "responder":  "Run: sudo python3 ~/tools/Responder/Responder.py -I eth0",
+    "nuclei":     "Deps: nuclei templates  |  git clone https://github.com/projectdiscovery/nuclei-templates ~/nuclei-templates",
+    "gobuster":   "Deps: wordlists  |  apt install wordlist  or  cp ~/SecLists",
+    "sqlmap":     "Deps: python3-pip, sqlmap  |  sqlmap -u <url> --batch",
+    "pwntools":   "Deps: python3, binutils  |  checksec, pwn tools in PATH",
+    "feroxbuster": "Deps: wordlists  |  feroxbuster -u <url> -w <wordlist>",
+    "subfinder":  "Deps: config  |  mkdir -p ~/.config/subfinder && touch ~/.config/subfinder/provider-config.yaml",
+    "httpx":      "Deps: nuclei-templates  |  echo <url> | httpx -status-code",
+    "rustscan":   "Deps: nmap (for scripts)  |  rustscan -a <target> -- -A",
+    "bat":        "Alias: alias cat='bat'  |  export BAT_THEME=Dracula",
+    "ripgrep":    "Alias: alias grep='rg'  |  rg -l <pattern>",
+    "fzf":        "Setup: $(fzf --bash)  |  export FZF_DEFAULT_COMMAND='fd --type f'",
 }
 
 
@@ -395,6 +426,21 @@ def _print_hint(pkg):
         print(f"  Hint: {POST_HINTS[pkg]}")
 
 
+def _verify_install(name):
+    if not name:
+        return
+    binary = shutil.which(name)
+    if binary:
+        r = _run_cmd([binary, "--version"], capture_output=True, text=True)
+        ver = (r.stdout or r.stderr or "").strip() if r.returncode == 0 else ""
+        msg = f"  Verified: {name}"
+        if ver:
+            msg += f"  ({ver})"
+        print(msg)
+    else:
+        print(f"  Warning: {name} not found in PATH")
+
+
 # ── Inline setup steps ──────────────────────────────────────────────────
 def _run_setup(setup_cmds, tool_name, dest):
     if not setup_cmds:
@@ -663,7 +709,8 @@ def install(line, setup=None):
         if first in CHECKERS_SIMPLE or first in ("rust", "flatpak"):
             filtered = []
             for pkg in pkgs:
-                if not check_installed(first, pkg):
+                pkg_name_only, _ = _parse_version_spec(pkg)
+                if not check_installed(first, pkg_name_only):
                     filtered.append(pkg)
             pkgs = filtered
             if not pkgs:
@@ -674,7 +721,12 @@ def install(line, setup=None):
         _run_cmd(MANAGERS[first] + pkgs)
         with _lock:
             stats["installed"] += 1
-        _print_hint(pkg_name_for_hint)
+
+        hint_name, _ = _parse_version_spec(pkg_name_for_hint)
+        _print_hint(hint_name)
+        if VERIFY and pkgs:
+            vname, _ = _parse_version_spec(pkgs[0])
+            _verify_install(vname)
 
     except Exception:
         with _lock:
@@ -697,9 +749,17 @@ def print_summary():
     print("=" * len(line))
 
 
+def _parse_version_spec(token):
+    m = re.match(r"([\w._-]+)\s*([=<>!~@].+)", token)
+    if m:
+        return m.group(1), m.group(2)
+    return token, None
+
+
 def parse_entries(lines):
     entries = []
     current_setup = []
+    current_section = None
     for raw in lines:
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
@@ -710,23 +770,31 @@ def parse_entries(lines):
             continue
         if stripped.startswith("@"):
             current_setup.append(raw[raw.index("@"):])
+        elif re.match(r"^\[.+\]$", stripped):
+            if current_setup:
+                if entries:
+                    entries[-1]["setup"] = current_setup
+                current_setup = []
+            current_section = stripped.strip("[]").strip()
         else:
             if current_setup:
                 if entries:
                     entries[-1]["setup"] = current_setup
                 current_setup = []
-            entries.append({"line": raw, "setup": []})
+            entries.append({"line": raw, "setup": [], "section": current_section})
     if current_setup and entries:
         entries[-1]["setup"] = current_setup
     return entries
 
 
 def main():
-    global AUTO_DETECT, DRY_RUN, VERBOSE, TOOLS_DIR
+    global AUTO_DETECT, DRY_RUN, VERBOSE, TOOLS_DIR, VERIFY
 
     args = []
     workers = 0
     log_path = None
+    only_sections = None
+    skip_sections = set()
     i = 1
     while i < len(sys.argv):
         arg = sys.argv[i]
@@ -761,12 +829,34 @@ def main():
                 i += 1
         elif arg.startswith("--log="):
             log_path = arg.split("=", 1)[1]
+        elif arg == "--verify":
+            VERIFY = True
+        elif arg.startswith("--only="):
+            only_sections = set(s.strip() for s in arg.split("=", 1)[1].split(","))
+        elif arg.startswith("--skip="):
+            skip_sections = set(s.strip() for s in arg.split("=", 1)[1].split(","))
         elif not arg.startswith("-"):
             args.append(arg)
         i += 1
 
+    # Load config file as defaults (CLI args override)
+    cfg = _load_config()
+    settings = cfg.get("settings", {})
+    if settings.get("auto") and not any(a == "--auto" for a in sys.argv[1:]):
+        AUTO_DETECT = True
+    if settings.get("dry_run") and not any(a == "--dry-run" for a in sys.argv[1:]):
+        DRY_RUN = True
+    if settings.get("verify") and not any(a == "--verify" for a in sys.argv[1:]):
+        VERIFY = True
+    if settings.get("workers") and not any(a.startswith(("-j", "--parallel", "-p")) for a in sys.argv[1:]):
+        workers = int(settings["workers"])
+    if settings.get("tools_dir") and not any(a.startswith("--tools-dir") for a in sys.argv[1:]):
+        TOOLS_DIR = Path(settings["tools_dir"]).expanduser()
+    if settings.get("verbose") and not any(a in ("-v", "--verbose", "-q", "--quiet") for a in sys.argv[1:]):
+        VERBOSE = 2
+
     if not args:
-        print("Usage: python loot.py [--auto] [--dry-run] [-v] [-q] [-j N] [--tools-dir PATH] [--log FILE] <manifest.txt> [...]")
+        print("Usage: python loot.py [--auto] [--dry-run] [-v] [-q] [-j N] [--tools-dir PATH] [--log FILE] [--verify] [--only=SECTIONS] [--skip=SECTIONS] <manifest.txt> [...]")
         sys.exit(1)
 
     # Read all manifests
@@ -779,6 +869,12 @@ def main():
     if not entries:
         print("  No packages to install.")
         return
+
+    # Filter by section
+    if only_sections is not None:
+        entries = [e for e in entries if e["section"] is not None and e["section"] in only_sections]
+    if skip_sections:
+        entries = [e for e in entries if e["section"] is None or e["section"] not in skip_sections]
 
     # Set up logging / quiet mode
     original_stdout = sys.stdout

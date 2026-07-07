@@ -140,6 +140,92 @@ KNOWN_TOOLS = {
 }
 ```
 
+## Section markers (`--only` / `--skip`)
+
+Organize your manifest with `[section]` headers and install only the groups you need:
+
+```txt
+[general]
+rust bat
+pip black
+
+[web]
+ffuf
+gobuster
+nuclei
+
+[cracking]
+hashcat
+john
+```
+
+```bash
+# Install only web tools
+loot --only=web packages.txt
+
+# Install everything except cracking
+loot --skip=cracking packages.txt
+
+# Multiple sections
+loot --only=web,recon packages.txt
+```
+
+Entries without a `[section]` header are always included unless `--only` is used.
+
+## Version pinning
+
+Specify exact versions — loot passes them through to the underlying manager:
+
+```txt
+pip requests==2.32.0
+npm webpack@5.0.0
+cargo ripgrep@14.0.0
+go github.com/ffuf/ffuf@v2.23.0
+```
+
+Pinned versions are still checked against what's already installed (version spec is stripped for the check — only the base package name is compared).
+
+## Install verification (`--verify`)
+
+After each install, loot checks for the binary in PATH and prints the installed version:
+
+```bash
+loot --verify packages.txt
+```
+
+Example output:
+```
+  Verified: ffuf  (v2.1.0)
+  Verified: hashcat  (v6.2.6)
+  Warning: bloodhound not found in PATH
+```
+
+## Dependency hints
+
+After install, loot prints setup tips and dependency reminders for tools that need additional configuration:
+
+```
+  Hint: Start Neo4j: sudo systemctl start neo4j  &&  bloodhound --no-sandbox
+  Hint: Deps: nuclei templates  |  git clone https://github.com/projectdiscovery/nuclei-templates ~/nuclei-templates
+  Hint: Deps: wordlists  |  feroxbuster -u <url> -w <wordlist>
+```
+
+## Configuration file (`loot.toml`)
+
+Set persistent defaults by placing a `loot.toml` in the current directory, `~/.config/loot/`, or `~/.loot.toml`:
+
+```toml
+[settings]
+auto = true
+workers = 4
+verify = true
+# tools_dir = "~/tools"
+# dry_run = false
+# verbose = false
+```
+
+CLI flags override config values for one-off overrides.
+
 ## Slow connection optimizations
 
 - **Local distro cache** checked first — answers in ~50ms with zero network
