@@ -8,3 +8,6 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Package manager lock file (not using uv for deployment)
+uv.lock

@@ -14,12 +14,23 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+import platform
+
 try:
     import distro
 except ImportError:
     distro = None
 
-# ── Known tools database (avoids wrong registry matches) ──────────────────
+# ── Platform detection ───────────────────────────────────────────────────
+SYSTEM = platform.system()
+ARCH   = platform.machine()
+
+TOOLS_DIR = Path.home() / "tools"
+BIN_DIR   = Path.home() / ".local" / "bin"
+CACHE_DIR = Path.home() / ".cache" / "loot"
+
+
+# ── Known tools database ─────────────────────────────────────────────────
 KNOWN_TOOLS = {
     "bloodhound":    ("github-release", "BloodHoundAD/BloodHound"),
     "hashcat":       ("dnf", "hashcat"),
@@ -71,7 +82,49 @@ POST_HINTS = {
 }
 
 
-def default_manager():
+# ── Platform helpers ─────────────────────────────────────────────────────
+def _cpu_count():
+    if SYSTEM == "Windows":
+        return int(os.environ.get("NUMBER_OF_PROCESSORS", 4))
+    elif SYSTEM == "Darwin":
+        r = subprocess.run(["sysctl", "-n", "hw.ncpu"], capture_output=True, text=True)
+        return int(r.stdout.strip() or 4)
+    r = subprocess.run(["nproc"], capture_output=True, text=True)
+    return int(r.stdout.strip() or 4)
+
+
+def _link_binary(src, name):
+    BIN_DIR.mkdir(parents=True, exist_ok=True)
+    if SYSTEM == "Windows":
+        bat = BIN_DIR / f"{name}.cmd"
+        bat.write_text(f'@echo off\r\n"{src}" %*\r\n')
+        print(f"  Linked {bat} -> {src}")
+    else:
+        dst = BIN_DIR / name
+        dst.unlink(missing_ok=True)
+        os.symlink(src, dst)
+        print(f"  Linked {dst} -> {src}")
+
+
+def native_manager():
+    if SYSTEM == "Linux":
+        return _linux_native()
+    elif SYSTEM == "Darwin":
+        if shutil.which("brew"):
+            return ["brew", "install"]
+        return ["pip3", "install"]
+    elif SYSTEM == "Windows":
+        if shutil.which("winget"):
+            return ["winget", "install"]
+        if shutil.which("choco"):
+            return ["choco", "install"]
+        if shutil.which("scoop"):
+            return ["scoop", "install"]
+        return ["pip", "install"]
+    return ["pip", "install"]
+
+
+def _linux_native():
     if distro is None:
         return ["sudo", "dnf", "install", "-y"]
     dist = distro.id()
@@ -86,8 +139,9 @@ def default_manager():
     }.get(dist, ["sudo", "dnf", "install", "-y"])
 
 
+# ── Resolve default manager key ──────────────────────────────────────────
 DISTRO_REPO_CMD = None
-if distro:
+if SYSTEM == "Linux" and distro:
     _dist = distro.id()
     if _dist in ("fedora", "rhel", "centos"):
         DISTRO_REPO_CMD = ["dnf", "list", "--cacheonly"]
@@ -99,8 +153,8 @@ if distro:
         if shutil.which("pacman"):
             DISTRO_REPO_CMD = ["pacman", "-Si"]
 
-
 MANAGERS = {
+    "dnf": ["sudo", "dnf", "install", "-y"],
     "go": ["go", "install"],
     "pip": ["pip", "install"],
     "rust": ["cargo", "install"],
@@ -117,6 +171,8 @@ MANAGERS = {
     "pkg": ["sudo", "pkg", "install"],
     "choco": ["choco", "install"],
     "winget": ["winget", "install"],
+    "scoop": ["scoop", "install"],
+    "port": ["sudo", "port", "install"],
 }
 
 CHECKERS_SIMPLE = {
@@ -127,16 +183,26 @@ CHECKERS_SIMPLE = {
     "snap": ["snap", "list"],
     "brew": ["brew", "list"],
     "winget": ["winget", "list"],
+    "choco": ["choco", "list", "--local-only"],
+    "scoop": ["scoop", "list"],
 }
+
+_DEFAULT_CMDS = native_manager()
+DEFAULT_KEY = None
+for k, v in MANAGERS.items():
+    if v == _DEFAULT_CMDS:
+        DEFAULT_KEY = k
+        break
+if DEFAULT_KEY is None:
+    DEFAULT_KEY = "native"
+    MANAGERS["native"] = _DEFAULT_CMDS
 
 _lock = threading.Lock()
 stats = {"total": 0, "installed": 0, "failed": 0, "already_installed": 0}
-
 AUTO_DETECT = False
 
 # ── Registry cache ────────────────────────────────────────────────────────
-CACHE_DIR = os.path.expanduser("~/.cache/loot")
-CACHE_FILE = os.path.join(CACHE_DIR, "registry_cache.json")
+CACHE_FILE = CACHE_DIR / "registry_cache.json"
 CACHE_TTL = 1800
 _registry_cache = None
 
@@ -160,7 +226,7 @@ def _load_cache():
 def _save_cache():
     if _registry_cache is None:
         return
-    os.makedirs(CACHE_DIR, exist_ok=True)
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
     data = {"results": _registry_cache, "cached_at": time.time()}
     with open(CACHE_FILE, "w") as f:
         json.dump(data, f)
@@ -179,6 +245,7 @@ def _cache_store(pkg, mgr):
 
 # ── Network helpers ──────────────────────────────────────────────────────
 _NETWORK_OK = None
+_UA = "loot/1.0"
 
 
 def _has_network():
@@ -188,7 +255,7 @@ def _has_network():
     try:
         req = urllib.request.Request(
             "http://clients3.google.com/generate_204",
-            headers={"User-Agent": "loot/1.0"},
+            headers={"User-Agent": _UA},
         )
         with urllib.request.urlopen(req, timeout=2):
             _NETWORK_OK = True
@@ -199,7 +266,7 @@ def _has_network():
 
 def _http_ok(url, timeout=2):
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "fedhmachine/1.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": _UA})
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status == 200
     except urllib.error.HTTPError:
@@ -210,7 +277,7 @@ def _http_ok(url, timeout=2):
 
 def _http_json(url, timeout=5):
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "fedhmachine/1.0", "Accept": "application/json"})
+        req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept": "application/json"})
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read())
     except Exception:
@@ -236,8 +303,8 @@ def detect_manager(pkg):
         return cached
 
     if _in_distro_cache(pkg):
-        _cache_store(pkg, "dnf")
-        return "dnf"
+        _cache_store(pkg, DEFAULT_KEY)
+        return DEFAULT_KEY
 
     if not _has_network():
         return None
@@ -262,28 +329,18 @@ def detect_manager(pkg):
     return None
 
 
+# ── Already-installed checks ─────────────────────────────────────────────
 def check_installed(first, pkg):
     if first in CHECKERS_SIMPLE:
         cmd = CHECKERS_SIMPLE[first] + [pkg]
         r = subprocess.run(cmd, capture_output=True)
         return r.returncode == 0
-
     if first == "rust":
-        r = subprocess.run(
-            ["cargo", "install", "--list"], capture_output=True, text=True
-        )
+        r = subprocess.run(["cargo", "install", "--list"], capture_output=True, text=True)
         return pkg in r.stdout
-
     if first == "flatpak":
         r = subprocess.run(["flatpak", "list", "--app"], capture_output=True, text=True)
         return pkg in r.stdout
-
-    if first == "choco":
-        r = subprocess.run(
-            ["choco", "list", "--local-only", pkg], capture_output=True, text=True
-        )
-        return "[Approved]" in r.stdout
-
     return False
 
 
@@ -297,41 +354,91 @@ def _print_hint(pkg):
         print(f"  Hint: {POST_HINTS[pkg]}")
 
 
+# ── Inline setup steps ──────────────────────────────────────────────────
+def _run_setup(setup_cmds, tool_name, dest):
+    if not setup_cmds:
+        return
+    ctx = {
+        "dir": str(dest),
+        "cores": str(_cpu_count()),
+        "prefix": str(Path.home() / ".local"),
+        "name": str(Path(dest).name),
+        "os": SYSTEM.lower(),
+    }
+    for raw in setup_cmds:
+        cmd = raw.strip()
+        if not cmd.startswith("@"):
+            continue
+        cmd = cmd[1:].strip()
+
+        # Platform filter
+        if cmd.startswith("linux:"):
+            if SYSTEM != "Linux":
+                continue
+            cmd = cmd[6:].strip()
+        elif cmd.startswith("macos:"):
+            if SYSTEM != "Darwin":
+                continue
+            cmd = cmd[6:].strip()
+        elif cmd.startswith("windows:"):
+            if SYSTEM != "Windows":
+                continue
+            cmd = cmd[8:].strip()
+
+        if not cmd:
+            continue
+
+        # Skip sudo on Windows
+        if SYSTEM == "Windows" and cmd.startswith("sudo "):
+            continue
+
+        cmd = cmd.format(**ctx)
+        r = subprocess.run(cmd, shell=True, capture_output=(stats.get("failed", 0) > 0))
+        if r.returncode != 0:
+            raise RuntimeError(f"Setup step failed ({r.returncode}): {cmd}")
+
+
 # ── GitHub releases ──────────────────────────────────────────────────────
 def _download(url, dest):
-    req = urllib.request.Request(url, headers={"User-Agent": "fedhmachine/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": _UA})
     with urllib.request.urlopen(req) as r:
         with open(dest, "wb") as f:
             shutil.copyfileobj(r, f)
 
 
 def _pick_asset(assets):
+    os_keywords = {
+        "Linux":   ("linux", "gnu"),
+        "Darwin":  ("darwin", "macos", "osx"),
+        "Windows": ("windows", "win", "nt"),
+    }
     arch_map = {"x86_64": ("amd64", "x86_64", "x64"), "aarch64": ("arm64", "aarch64")}
-    os_map = {"linux": ("linux", "Linux", "gnu"), "darwin": ("darwin", "macos", "osx")}
-
-    sys_arch = os.uname().machine
-    sys_os = sys.platform.lower()
+    arch_kw = arch_map.get(ARCH, ())
+    os_kw = os_keywords.get(SYSTEM, ())
 
     def score(asset):
         s = 0
         name = asset.get("name", "").lower()
-        if any(a in name for a in os_map.get("linux", ())):
+        if any(kw in name for kw in os_kw):
             s += 10
-        elif any(a in name for a in os_map.get("darwin", ())):
-            s += 5
-        if sys_arch in arch_map:
-            if any(a in name for a in arch_map[sys_arch]):
-                s += 10
+        if any(kw in name for kw in arch_kw):
+            s += 10
         if name.endswith((".tar.gz", ".tar.xz", ".tar.bz2", ".tgz")):
             s += 3
         elif name.endswith(".zip"):
             s += 2
-        elif not any(name.endswith(e) for e in (".gz", ".xz", ".bz2", ".zip", ".tgz", ".tar")):
+        elif SYSTEM == "Windows" and name.endswith(".exe"):
+            s += 5
+        elif SYSTEM == "Darwin" and name.endswith(".dmg"):
+            s += 3
+        if not any(name.endswith(e) for e in (".gz", ".xz", ".bz2", ".zip", ".tgz", ".tar", ".exe", ".dmg", ".msi")):
             s += 1
         if "debug" in name or "dbg" in name:
             s -= 20
         if "source" in name:
             s -= 5
+        if "386" in name or "i686" in name:
+            s -= 10
         return s
 
     scored = [(score(a), a) for a in assets]
@@ -349,7 +456,8 @@ def _extract_asset(asset_path, dest_dir, strip_top=True):
     else:
         bin_name = os.path.basename(asset_path)
         shutil.move(asset_path, os.path.join(dest_dir, bin_name))
-        os.chmod(os.path.join(dest_dir, bin_name), 0o755)
+        if SYSTEM != "Windows":
+            os.chmod(os.path.join(dest_dir, bin_name), 0o755)
         return
 
     if strip_top:
@@ -360,27 +468,28 @@ def _extract_asset(asset_path, dest_dir, strip_top=True):
                 shutil.move(os.path.join(inner, fname), os.path.join(dest_dir, fname))
             os.rmdir(inner)
 
-    for root, dirs, files in os.walk(dest_dir):
-        for f in files:
-            fp = os.path.join(root, f)
-            if os.path.isfile(fp) and not os.access(fp, os.X_OK):
-                st = os.stat(fp)
-                if st.st_mode & 0o444:
-                    os.chmod(fp, st.st_mode | 0o111)
+    if SYSTEM != "Windows":
+        for root, _, files in os.walk(dest_dir):
+            for f in files:
+                fp = os.path.join(root, f)
+                if os.path.isfile(fp) and not os.access(fp, os.X_OK):
+                    st = os.stat(fp)
+                    if st.st_mode & 0o444:
+                        os.chmod(fp, st.st_mode | 0o111)
 
 
-def github_release_install(spec):
+def github_release_install(spec, setup=None):
     spec = spec.strip().rstrip("/")
     if "/" not in spec:
-        return
+        raise RuntimeError(f"Invalid release spec: {spec}")
     user, repo = spec.split("/", 1)
     repo = repo.split("/")[0]
-    tools_dir = os.path.expanduser("~/tools")
-    dest_dir = os.path.join(tools_dir, repo.lower())
-    os.makedirs(tools_dir, exist_ok=True)
+    dest_dir = str(TOOLS_DIR / repo.lower())
+    TOOLS_DIR.mkdir(parents=True, exist_ok=True)
 
-    if os.path.exists(dest_dir):
-        subprocess.run(["rm", "-rf", dest_dir])
+    dest = Path(dest_dir)
+    if dest.exists():
+        shutil.rmtree(dest_dir)
 
     api_url = f"https://api.github.com/repos/{user}/{repo}/releases/latest"
     data = _http_json(api_url)
@@ -390,52 +499,51 @@ def github_release_install(spec):
     tag = data.get("tag_name", "latest")
     assets = data.get("assets", [])
     if not assets:
-        raise RuntimeError(f"No assets found in {user}/{repo} release {tag}")
+        raise RuntimeError(f"No assets in {user}/{repo} release {tag}")
 
     asset = _pick_asset(assets)
     if not asset:
-        raise RuntimeError(f"No matching asset for {user}/{repo} release {tag}")
+        raise RuntimeError(f"No matching asset for {user}/{repo} {tag}")
 
     dl_url = asset["browser_download_url"]
     fname = asset["name"]
-    tmp = os.path.join(tools_dir, f".{repo}_download_{fname}")
+    tmp = str(TOOLS_DIR / f".{repo}_download_{fname}")
 
     _download(dl_url, tmp)
-    os.makedirs(dest_dir, exist_ok=True)
-    _extract_asset(tmp, dest_dir)
-
+    dest.mkdir(parents=True, exist_ok=True)
+    _extract_asset(tmp, str(dest))
     os.remove(tmp)
 
-    for f in os.listdir(dest_dir):
-        fp = os.path.join(dest_dir, f)
-        if os.path.isfile(fp) and os.access(fp, os.X_OK):
-            link = os.path.expanduser(f"~/.local/bin/{f}")
-            os.makedirs(os.path.dirname(link), exist_ok=True)
-            if os.path.exists(link):
-                os.remove(link)
-            os.symlink(fp, link)
-            print(f"  Linked ~/.local/bin/{f} -> {fp}")
+    bin_name = None
+    for f in dest.iterdir():
+        if f.is_file() and SYSTEM != "Windows" and os.access(f, os.X_OK):
+            _link_binary(str(f), f.name)
+            if bin_name is None:
+                bin_name = f.name
+
+    if setup:
+        _run_setup(setup, repo, str(dest))
+        for f in dest.iterdir():
+            if f.is_file() and SYSTEM != "Windows" and os.access(f, os.X_OK) and f.name != bin_name:
+                _link_binary(str(f), f.name)
 
 
 # ── Git clone ────────────────────────────────────────────────────────────
-def git_clone(line):
+def git_clone(line, setup=None):
     url = line.strip()
     branch = None
 
     if "#" in url:
         url, branch = url.split("#", 1)
-
     url = re.sub(r"\.git$", "", url)
-
     if re.match(r"^[\w.-]+/[\w.-]+$", url) and "github.com" not in url:
         url = f"https://github.com/{url}"
-
     if not url.startswith("http"):
         url = f"https://{url}"
 
-    os.makedirs(os.path.expanduser("~/tools"), exist_ok=True)
+    TOOLS_DIR.mkdir(parents=True, exist_ok=True)
     name = url.rstrip("/").split("/")[-1]
-    dest = os.path.expanduser(f"~/tools/{name}")
+    dest = str(TOOLS_DIR / name)
 
     if os.path.exists(dest):
         subprocess.run(["git", "-C", dest, "pull", "--ff-only"], check=True)
@@ -446,9 +554,12 @@ def git_clone(line):
         cmd += [url, dest]
         subprocess.run(cmd, check=True)
 
+    if setup:
+        _run_setup(setup, name, dest)
+
 
 # ── Core install logic ───────────────────────────────────────────────────
-def install(line):
+def install(line, setup=None):
     line = line.strip()
     line = line.split("#", 1)[0].strip()
     if not line:
@@ -457,18 +568,18 @@ def install(line):
     with _lock:
         stats["total"] += 1
 
+    pkg_name_for_hint = line.split()[0] if line.split() else ""
+
     try:
-        # GitHub URL → git clone
         if re.match(r"(https?://)?github\.com/", line):
-            git_clone(line)
+            git_clone(line, setup)
             with _lock:
                 stats["installed"] += 1
             return
 
-        # release: prefix → GitHub release download
         if re.match(r"^release:", line):
             spec = line.split(":", 1)[1].strip()
-            github_release_install(spec)
+            github_release_install(spec, setup)
             with _lock:
                 stats["installed"] += 1
             return
@@ -477,21 +588,18 @@ def install(line):
         first = parts[0]
         rest = parts[1] if len(parts) > 1 else ""
 
-        # Bare name (not a known manager keyword)
         if first not in MANAGERS:
             pkg_name = first
-
-            # Check known-tools database
             if pkg_name in KNOWN_TOOLS:
                 method, target = KNOWN_TOOLS[pkg_name]
                 if method == "github-release":
-                    github_release_install(target)
+                    github_release_install(target, setup)
                     with _lock:
                         stats["installed"] += 1
                     _print_hint(pkg_name)
                     return
                 elif method == "git":
-                    git_clone(target)
+                    git_clone(target, setup)
                     with _lock:
                         stats["installed"] += 1
                     return
@@ -500,28 +608,22 @@ def install(line):
                     rest = target
             elif AUTO_DETECT:
                 mgr = detect_manager(pkg_name)
-                if mgr and has_manager(mgr):
-                    first = mgr
-                else:
-                    first = "dnf"
+                first = mgr if (mgr and has_manager(mgr)) else DEFAULT_KEY
                 rest = pkg_name
             else:
-                first = "dnf"
+                first = DEFAULT_KEY
                 rest = pkg_name
+            pkg_name_for_hint = pkg_name
 
         pkgs = shlex.split(rest) if rest else []
 
-        # Go needs @latest suffix
         if first == "go":
             pkgs = [f"{p}@latest" for p in pkgs]
 
-        # Already-installed check (non-distro managers only)
-        if first in CHECKERS_SIMPLE or first in ("rust", "flatpak", "choco"):
+        if first in CHECKERS_SIMPLE or first in ("rust", "flatpak"):
             filtered = []
             for pkg in pkgs:
-                if check_installed(first, pkg):
-                    pass
-                else:
+                if not check_installed(first, pkg):
                     filtered.append(pkg)
             pkgs = filtered
             if not pkgs:
@@ -534,7 +636,7 @@ def install(line):
         with _lock:
             stats["installed"] += 1
 
-        _print_hint(rest.split()[0] if rest else "")
+        _print_hint(pkg_name_for_hint)
 
     except Exception:
         with _lock:
@@ -553,6 +655,33 @@ def print_summary():
     print("=" * len(line))
     print(line)
     print("=" * len(line))
+
+
+def parse_entries(lines):
+    entries = []
+    current_setup = []
+    for raw in lines:
+        stripped = raw.strip()
+
+        if not stripped or stripped.startswith("#"):
+            if current_setup:
+                entries[-1]["setup"] = current_setup
+                current_setup = []
+            continue
+
+        if stripped.startswith("@"):
+            current_setup.append(raw[raw.index("@"):])
+        else:
+            if current_setup:
+                entries[-1]["setup"] = current_setup
+                current_setup = []
+            entries.append({"line": raw, "setup": []})
+
+    if current_setup:
+        if entries:
+            entries[-1]["setup"] = current_setup
+
+    return entries
 
 
 def main():
@@ -587,12 +716,14 @@ def main():
     with open(args[0]) as f:
         lines = [l for l in f]
 
+    entries = parse_entries(lines)
+
     if workers:
         with ThreadPoolExecutor(max_workers=workers) as exe:
-            list(exe.map(install, lines))
+            list(exe.map(lambda e: install(e["line"], e["setup"]), entries))
     else:
-        for line in lines:
-            install(line)
+        for e in entries:
+            install(e["line"], e["setup"])
 
     print_summary()
 
